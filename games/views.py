@@ -5,10 +5,12 @@ from decimal import Decimal, InvalidOperation
 from django.core.cache import cache
 from django.db.models import Prefetch
 from django.http import JsonResponse
-from rest_framework import filters, status, viewsets
+from rest_framework import filters, serializers, status, viewsets
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
 from rest_framework.views import APIView
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
 
 from .models import Game, Platform
 from .serializers import GameSerializer
@@ -41,6 +43,16 @@ def games_plain_django(request):
 
 
 class HelloAPIView(APIView):
+    @extend_schema(
+        responses=inline_serializer(
+            name="HelloResponse",
+            fields={
+                "message": serializers.CharField(),
+                "status": serializers.CharField(),
+            },
+        ),
+        tags=["Общее"]
+    )
     def get(self, request):
         return Response({"message": "Hello, DRF!", "status": "It works on my machine"})
 
@@ -89,6 +101,18 @@ class GameViewSet(viewsets.ModelViewSet):
                 queryset = queryset.filter(rating__lte=max_value) # LTE — Less Than or Equal
         return queryset.distinct()
 
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("genre", OpenApiTypes.STR, description="Фильтр по жанру."),
+            OpenApiParameter("developer", OpenApiTypes.INT, description="ID разработчика"),
+            OpenApiParameter("platform", OpenApiTypes.INT, description="ID платформы."),
+            OpenApiParameter("min_rating", OpenApiTypes.NUMBER, description="Минимальный рейтинг"),
+            OpenApiParameter("max_rating", OpenApiTypes.NUMBER, description="Максимальный рейтинг"),
+        ],
+        tags=["Игры"],
+    )
+
     def list(self, request, *args, **kwargs):
         return cached_response(request, lambda: super(GameViewSet, self).list(request, *args, **kwargs))
 
@@ -110,14 +134,19 @@ class GameViewSet(viewsets.ModelViewSet):
 
 
 class DeveloperGameViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = Game.objects.all()
     serializer_class = GameSerializer
 
     def get_queryset(self):
-        return Game.objects.filter(developer_id=self.kwargs["developer_pk"]).select_related(
+        queryset = Game.objects.select_related(
             "developer"
         ).prefetch_related(
             Prefetch("platforms", queryset=Platform.objects.order_by("name"))
         )
+        developer_id = self.kwargs.get("developer_pk")
+        if developer_id is not None:
+            queryset = queryset.filter(developer_id=developer_id)
+        return queryset
 
     def list(self, request, *args, **kwargs):
         return cached_response(request, lambda: super(DeveloperGameViewSet, self).list(request, *args, **kwargs))
