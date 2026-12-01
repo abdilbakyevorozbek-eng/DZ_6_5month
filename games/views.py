@@ -1,22 +1,50 @@
-import logging
 import hashlib
+import logging
 from decimal import Decimal, InvalidOperation
+from typing import Optional
 
 from django.core.cache import cache
 from django.db.models import Prefetch
 from django.http import JsonResponse
-from rest_framework import filters, serializers, status, viewsets
-from rest_framework.response import Response
-from rest_framework.exceptions import ValidationError
-from rest_framework.views import APIView
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import filters, permissions, serializers, status, viewsets
+from rest_framework.exceptions import ValidationError
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from .models import Game, Platform
 from .serializers import GameSerializer
 
 logger = logging.getLogger(__name__)
 CACHE_TTL = 60
+
+
+class GameRolePermission(permissions.DjangoModelPermissions):
+    """
+    - Неавторизованные пользователи: только безопасные методы чтения (GET, HEAD, OPTIONS).
+    - Читатели (group with view_game): просмотр (GET).
+    - Редакторы (groups with add_game, change_game): создание (POST) и изменение (PUT/PATCH),
+      при наличии view_game — просмотр; без delete_game удаление (DELETE) запрещено.
+    """
+
+    perms_map = {
+        "GET": ["%(app_label)s.view_%(model_name)s"],
+        "OPTIONS": [],
+        "HEAD": [],
+        "POST": ["%(app_label)s.add_%(model_name)s"],
+        "PUT": ["%(app_label)s.change_%(model_name)s"],
+        "PATCH": ["%(app_label)s.change_%(model_name)s"],
+        "DELETE": ["%(app_label)s.delete_%(model_name)s"],
+    }
+
+    def has_permission(self, request, view):
+        if request.method in permissions.SAFE_METHODS and (
+            not request.user or not request.user.is_authenticated
+        ):
+            return True
+
+        return super().has_permission(request, view)
 
 
 def cached_response(request, get_response):
@@ -42,6 +70,24 @@ def games_plain_django(request):
     return JsonResponse(data, safe=False)
 
 
+def _parse_rating_param(raw_value: Optional[str], param_name: str) -> Optional[Decimal]:
+    if raw_value is None or raw_value.strip() == "":
+        return None
+
+    try:
+        value = Decimal(raw_value.strip())
+    except InvalidOperation:
+        raise ValidationError({param_name: "Рейтинг должен быть числом от 0 до 10."})
+
+    if not value.is_finite():
+        raise ValidationError({param_name: "Рейтинг должен быть конечным числом от 0 до 10."})
+
+    if not (Decimal("0") <= value <= Decimal("10")):
+        raise ValidationError({param_name: "Рейтинг должен быть в диапазоне от 0 до 10."})
+
+    return value
+
+
 class HelloAPIView(APIView):
     @extend_schema(
         responses=inline_serializer(
@@ -51,7 +97,7 @@ class HelloAPIView(APIView):
                 "status": serializers.CharField(),
             },
         ),
-        tags=["Общее"]
+        tags=["Общее"],
     )
     def get(self, request):
         return Response({"message": "Hello, DRF!", "status": "It works on my machine"})
@@ -59,6 +105,7 @@ class HelloAPIView(APIView):
 
 class GameViewSet(viewsets.ModelViewSet):
     serializer_class = GameSerializer
+    permission_classes = [GameRolePermission]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["title", "genre", "developer__name"]
     ordering_fields = ["title", "rating", "released", "created_at"]
@@ -81,43 +128,39 @@ class GameViewSet(viewsets.ModelViewSet):
         min_rating = self.request.query_params.get("min_rating")
         max_rating = self.request.query_params.get("max_rating")
         if min_rating is not None or max_rating is not None:
-            try:
-                min_value = Decimal(min_rating) if min_rating is not None else None
-                max_value = Decimal(max_rating) if max_rating is not None else None
-            except InvalidOperation:
-                raise ValidationError({"rating": "Укажите число от 0 до 10."})
+            min_value = _parse_rating_param(min_rating, "min_rating")
+            max_value = _parse_rating_param(max_rating, "max_rating")
 
-            if any(value is not None and not value.is_finite() for value in (min_value, max_value)):
-                raise ValidationError({"rating": "Укажите конечное число от 0 до 10."})
-            if any(value is not None and not Decimal("0") <= value <= Decimal("10")
-                   for value in (min_value, max_value)):
-                raise ValidationError({"rating": "Рейтинг должен быть от 0 до 10."})
             if min_value is not None and max_value is not None and min_value > max_value:
                 raise ValidationError({"rating": "min_rating не может быть больше max_rating."})
 
             if min_value is not None:
-                queryset = queryset.filter(rating__gte=min_value) # GTE — Greater Than or Equal
+                queryset = queryset.filter(rating__gte=min_value)
             if max_value is not None:
-                queryset = queryset.filter(rating__lte=max_value) # LTE — Less Than or Equal
-        return queryset.distinct()
+                queryset = queryset.filter(rating__lte=max_value)
 
+        return queryset.distinct()
 
     @extend_schema(
         parameters=[
+            OpenApiParameter("search", OpenApiTypes.STR, description="Поиск по названию, жанру или разработчику."),
             OpenApiParameter("genre", OpenApiTypes.STR, description="Фильтр по жанру."),
-            OpenApiParameter("developer", OpenApiTypes.INT, description="ID разработчика"),
+            OpenApiParameter("developer", OpenApiTypes.INT, description="ID разработчика."),
             OpenApiParameter("platform", OpenApiTypes.INT, description="ID платформы."),
-            OpenApiParameter("min_rating", OpenApiTypes.NUMBER, description="Минимальный рейтинг"),
-            OpenApiParameter("max_rating", OpenApiTypes.NUMBER, description="Максимальный рейтинг"),
+            OpenApiParameter("min_rating", OpenApiTypes.NUMBER, description="Минимальный рейтинг (0–10)."),
+            OpenApiParameter("max_rating", OpenApiTypes.NUMBER, description="Максимальный рейтинг (0–10)."),
         ],
         tags=["Игры"],
     )
-
     def list(self, request, *args, **kwargs):
-        return cached_response(request, lambda: super(GameViewSet, self).list(request, *args, **kwargs))
+        return cached_response(
+            request, lambda: super(GameViewSet, self).list(request, *args, **kwargs)
+        )
 
     def retrieve(self, request, *args, **kwargs):
-        return cached_response(request, lambda: super(GameViewSet, self).retrieve(request, *args, **kwargs))
+        return cached_response(
+            request, lambda: super(GameViewSet, self).retrieve(request, *args, **kwargs)
+        )
 
     def perform_create(self, serializer):
         serializer.save()
@@ -138,9 +181,7 @@ class DeveloperGameViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = GameSerializer
 
     def get_queryset(self):
-        queryset = Game.objects.select_related(
-            "developer"
-        ).prefetch_related(
+        queryset = Game.objects.select_related("developer").prefetch_related(
             Prefetch("platforms", queryset=Platform.objects.order_by("name"))
         )
         developer_id = self.kwargs.get("developer_pk")
@@ -149,4 +190,7 @@ class DeveloperGameViewSet(viewsets.ReadOnlyModelViewSet):
         return queryset
 
     def list(self, request, *args, **kwargs):
-        return cached_response(request, lambda: super(DeveloperGameViewSet, self).list(request, *args, **kwargs))
+        return cached_response(
+            request,
+            lambda: super(DeveloperGameViewSet, self).list(request, *args, **kwargs),
+        )
